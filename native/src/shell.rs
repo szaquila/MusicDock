@@ -1,40 +1,27 @@
 // Windows / Linux 原生窗口外壳：系统 WebView（WebView2 / WebKitGTK）。
-use crate::*;
-use serde_json::{Value as V, json};
 use std::collections::HashMap;
+
+use serde_json::{Value as V, json};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
-    window::{Window, WindowBuilder, WindowId},
+    platform::windows::IconExtWindows,
+    window::{Icon, Window, WindowBuilder, WindowId},
 };
 use unicode_normalization::UnicodeNormalization;
 use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
+use crate::*;
+
 const SITES: &str = include_str!("../sites.json");
 
 enum UserEvent {
-    Bridge {
-        id: u64,
-        action: String,
-        key: String,
-    },
-    Dropped {
-        paths: Vec<PathBuf>,
-    },
-    Toolbar {
-        key: String,
-        action: String,
-    },
-    AccountNav {
-        key: String,
-        url: String,
-    },
-    AccountLoad {
-        key: String,
-        url: String,
-        finished: bool,
-    },
+    Bridge { id: u64, action: String, key: String },
+    Dropped { paths: Vec<PathBuf> },
+    Toolbar { key: String, action: String },
+    AccountNav { key: String, url: String },
+    AccountLoad { key: String, url: String, finished: bool },
 }
 
 struct Account {
@@ -63,11 +50,7 @@ pub fn run(url: String, local: server::LocalFiles) -> Result<()> {
     {
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn CreateMutexW(
-                attrs: *mut std::ffi::c_void,
-                owner: i32,
-                name: *const u16,
-            ) -> *mut std::ffi::c_void;
+            fn CreateMutexW(attrs: *mut std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
             fn GetLastError() -> u32;
         }
         let name: Vec<u16> = "Local\\MusicDockSingleInstance\0".encode_utf16().collect();
@@ -86,8 +69,10 @@ pub fn run(url: String, local: server::LocalFiles) -> Result<()> {
     let sites: V = serde_json::from_str(SITES)?;
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let window_icon = Icon::from_resource(1, None)?;
     let window = WindowBuilder::new()
         .with_title("音乐坞")
+        .with_window_icon(Some(window_icon))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(800.0, 585.0))
         .build(&event_loop)?;
@@ -95,8 +80,7 @@ pub fn run(url: String, local: server::LocalFiles) -> Result<()> {
     let data_base = db::expand(&std::env::var("MUSICDOCK_HOME").unwrap_or("~/.musicdock".into()));
     let main_dir = data_base.join("webview").join("main");
     let _ = fs::create_dir_all(&main_dir);
-    let main_ctx: &'static mut wry::WebContext =
-        Box::leak(Box::new(wry::WebContext::new(Some(main_dir))));
+    let main_ctx: &'static mut wry::WebContext = Box::leak(Box::new(wry::WebContext::new(Some(main_dir))));
     let main = build_main(&window, &root, &proxy, main_ctx)?;
     let state = AppState {
         root,
@@ -142,15 +126,8 @@ pub fn run(url: String, local: server::LocalFiles) -> Result<()> {
                 if let Some(account) = st.accounts.values().find(|a| a.window.id() == window_id) {
                     let scale = account.window.scale_factor();
                     let logical = size.to_logical::<f64>(scale);
-                    let _ = account
-                        .toolbar
-                        .set_bounds(rect(0.0, 0.0, logical.width, 56.0));
-                    let _ = account.page.set_bounds(rect(
-                        0.0,
-                        56.0,
-                        logical.width,
-                        (logical.height - 56.0).max(1.0),
-                    ));
+                    let _ = account.toolbar.set_bounds(rect(0.0, 0.0, logical.width, 56.0));
+                    let _ = account.page.set_bounds(rect(0.0, 56.0, logical.width, (logical.height - 56.0).max(1.0)));
                 }
             }
             Event::UserEvent(event) => match event {
@@ -173,19 +150,9 @@ pub fn run(url: String, local: server::LocalFiles) -> Result<()> {
                         let should_scan = st
                             .accounts
                             .get(&key)
-                            .map(|a| {
-                                a.scan
-                                    && site
-                                        .as_ref()
-                                        .map(|site_val| {
-                                            host_of(s(&site_val["url"])) == host_of(&a.url)
-                                        })
-                                        .unwrap_or(false)
-                            })
+                            .map(|a| a.scan && site.as_ref().map(|site_val| host_of(s(&site_val["url"])) == host_of(&a.url)).unwrap_or(false))
                             .unwrap_or(false);
-                        if should_scan
-                            && let (Some(site), Some(account)) = (site, st.accounts.get_mut(&key))
-                        {
+                        if should_scan && let (Some(site), Some(account)) = (site, st.accounts.get_mut(&key)) {
                             account.scan = false;
                             let script = scan_script(&site);
                             let _ = account.page.evaluate_script(&script);
@@ -210,11 +177,7 @@ fn debug_log(message: &str) {
     }
     let base = db::expand(&std::env::var("MUSICDOCK_HOME").unwrap_or("~/.musicdock".into()));
     let _ = fs::create_dir_all(&base);
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(base.join("shell.log"))
-    {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(base.join("shell.log")) {
         let _ = writeln!(file, "{message}");
     }
 }
@@ -249,12 +212,7 @@ fn bridge_js() -> &'static str {
 })();"#
 }
 
-fn build_main(
-    window: &Window,
-    root: &str,
-    proxy: &EventLoopProxy<UserEvent>,
-    ctx: &'static mut wry::WebContext,
-) -> Result<WebView> {
+fn build_main(window: &Window, root: &str, proxy: &EventLoopProxy<UserEvent>, ctx: &'static mut wry::WebContext) -> Result<WebView> {
     let ipc = proxy.clone();
     let drag = proxy.clone();
     let nav_root = root.to_string();
@@ -284,9 +242,7 @@ fn build_main(
     let builder = {
         use wry::WebViewBuilderExtWindows;
         match std::env::var("MUSICDOCK_DEVTOOLS_PORT") {
-            Ok(port) if !port.is_empty() => {
-                builder.with_additional_browser_args(format!("--remote-debugging-port={port}"))
-            }
+            Ok(port) if !port.is_empty() => builder.with_additional_browser_args(format!("--remote-debugging-port={port}")),
             _ => builder,
         }
     };
@@ -312,20 +268,11 @@ impl AppState {
     fn resolve(&self, id: u64, result: Result<V>) {
         let script = match result {
             Ok(v) => format!("window.__dockResolve({id}, true, {}, null);", v),
-            Err(e) => format!(
-                "window.__dockResolve({id}, false, null, {});",
-                json!(e.to_string())
-            ),
+            Err(e) => format!("window.__dockResolve({id}, false, null, {});", json!(e.to_string())),
         };
         let _ = self.main.evaluate_script(&script);
     }
-    fn bridge(
-        &mut self,
-        target: &EventLoopWindowTarget<UserEvent>,
-        id: u64,
-        action: &str,
-        key: &str,
-    ) {
+    fn bridge(&mut self, target: &EventLoopWindowTarget<UserEvent>, id: u64, action: &str, key: &str) {
         match action {
             "tags" => {
                 let value = self
@@ -368,20 +315,12 @@ impl AppState {
         if entries.is_empty() {
             return;
         }
-        let script = format!(
-            "window.openNativeFiles && window.openNativeFiles({});",
-            V::Array(entries)
-        );
+        let script = format!("window.openNativeFiles && window.openNativeFiles({});", V::Array(entries));
         if let Err(error) = self.main.evaluate_script(&script) {
             debug_log(&format!("evaluate openNativeFiles error: {error}"));
         }
     }
-    fn open_account(
-        &mut self,
-        target: &EventLoopWindowTarget<UserEvent>,
-        key: &str,
-        site: &V,
-    ) -> Result<()> {
+    fn open_account(&mut self, target: &EventLoopWindowTarget<UserEvent>, key: &str, site: &V) -> Result<()> {
         if let Some(account) = self.accounts.get_mut(key) {
             account.window.set_focus();
             account.scan = true;
@@ -398,8 +337,7 @@ impl AppState {
         let data_dir = base.join("webview").join(key);
         let _ = fs::create_dir_all(&data_dir);
         if !self.contexts.contains_key(key) {
-            let leaked: &'static mut wry::WebContext =
-                Box::leak(Box::new(wry::WebContext::new(Some(data_dir))));
+            let leaked: &'static mut wry::WebContext = Box::leak(Box::new(wry::WebContext::new(Some(data_dir))));
             self.contexts.insert(key.to_string(), leaked);
         }
         let toolbar_proxy = self.proxy.clone();
@@ -440,10 +378,7 @@ impl AppState {
                 .with_navigation_handler(move |url| {
                     let allow = nav_allowed(&nav_site, &url);
                     if allow {
-                        let _ = nav_proxy.send_event(UserEvent::AccountNav {
-                            key: nav_key.clone(),
-                            url,
-                        });
+                        let _ = nav_proxy.send_event(UserEvent::AccountNav { key: nav_key.clone(), url });
                     }
                     allow
                 })
@@ -537,15 +472,9 @@ impl AppState {
                 }
             }
             "import" => {
-                let url = self
-                    .accounts
-                    .get(key)
-                    .and_then(|account| canonical_playlist_url(key, &account.url));
+                let url = self.accounts.get(key).and_then(|account| canonical_playlist_url(key, &account.url));
                 if let Some(url) = url {
-                    let script = format!(
-                        "window.dispatchEvent(new CustomEvent('mdPlaylist', {{detail: {}}}));",
-                        json!(url)
-                    );
+                    let script = format!("window.dispatchEvent(new CustomEvent('mdPlaylist', {{detail: {}}}));", json!(url));
                     let _ = self.main.evaluate_script(&script);
                     self.accounts.remove(key);
                     self.main_window.set_focus();
@@ -584,12 +513,7 @@ impl AppState {
     }
 }
 
-fn register_files(
-    paths: Vec<PathBuf>,
-    root: &str,
-    local: &server::LocalFiles,
-    file_keys: &mut HashMap<String, PathBuf>,
-) -> Vec<V> {
+fn register_files(paths: Vec<PathBuf>, root: &str, local: &server::LocalFiles, file_keys: &mut HashMap<String, PathBuf>) -> Vec<V> {
     let mut lrcs: HashMap<String, PathBuf> = HashMap::new();
     for path in &paths {
         let is_lrc = path
@@ -609,11 +533,7 @@ fn register_files(
         if !path.is_file() || media::audio_mime(&path).is_none() {
             continue;
         }
-        let Some(name) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-        else {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
             continue;
         };
         let size = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -642,14 +562,15 @@ fn register_files(
 
 #[cfg(target_os = "windows")]
 fn pick_files() -> Vec<PathBuf> {
-    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-    use windows::Win32::UI::Shell::{
-        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    use windows::{
+        Win32::{
+            System::Com::{CLSCTX_ALL, CoCreateInstance},
+            UI::Shell::{FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH},
+        },
+        core::HSTRING,
     };
-    use windows::core::HSTRING;
     let pick = || -> windows::core::Result<Vec<PathBuf>> {
-        let dialog: IFileOpenDialog =
-            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
+        let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
         unsafe {
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST)?;
@@ -684,17 +605,12 @@ fn pick_files() -> Vec<PathBuf> {
         Some("选择音频文件"),
         None::<&gtk::Window>,
         gtk::FileChooserAction::Open,
-        &[
-            ("取消", gtk::ResponseType::Cancel),
-            ("打开", gtk::ResponseType::Accept),
-        ],
+        &[("取消", gtk::ResponseType::Cancel), ("打开", gtk::ResponseType::Accept)],
     );
     dialog.set_select_multiple(true);
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("音频文件"));
-    for pattern in [
-        "*.mp3", "*.flac", "*.m4a", "*.wav", "*.ogg", "*.opus", "*.aac", "*.lrc",
-    ] {
+    for pattern in ["*.mp3", "*.flac", "*.m4a", "*.wav", "*.ogg", "*.opus", "*.aac", "*.lrc"] {
         filter.add_pattern(pattern);
     }
     dialog.add_filter(filter);
@@ -708,10 +624,7 @@ fn pick_files() -> Vec<PathBuf> {
 }
 
 fn host_of(url: &str) -> String {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or("");
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
     rest.split(['/', '?', '#'])
         .next()
         .unwrap_or("")
@@ -742,17 +655,10 @@ fn nav_allowed(site: &V, url: &str) -> bool {
         .flatten()
         .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
         .collect();
-    for extra in [
-        "open.weixin.qq.com",
-        "graph.qq.com",
-        "ptlogin2.qq.com",
-        "oauth.weibo.com",
-    ] {
+    for extra in ["open.weixin.qq.com", "graph.qq.com", "ptlogin2.qq.com", "oauth.weibo.com"] {
         hosts.push(extra.to_string());
     }
-    hosts
-        .iter()
-        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    hosts.iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
 fn canonical_playlist_url(key: &str, url: &str) -> Option<String> {
@@ -807,8 +713,9 @@ window.addEventListener("DOMContentLoaded", () => window.ipc.postMessage(JSON.st
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::{Arc, Mutex};
+
+    use super::*;
 
     #[test]
     fn native_file_registration_pairs_lyrics() {
@@ -822,18 +729,8 @@ mod tests {
             &mut keys,
         );
         assert_eq!(entries.len(), 1);
-        assert!(
-            entries[0]["url"]
-                .as_str()
-                .unwrap()
-                .starts_with("http://127.0.0.1:1/prefix/api/local/")
-        );
-        assert!(
-            entries[0]["lrcUrl"]
-                .as_str()
-                .unwrap()
-                .contains("/api/local/")
-        );
+        assert!(entries[0]["url"].as_str().unwrap().starts_with("http://127.0.0.1:1/prefix/api/local/"));
+        assert!(entries[0]["lrcUrl"].as_str().unwrap().contains("/api/local/"));
         let key = format!("tide.mp3:{}", entries[0]["size"].as_u64().unwrap());
         assert!(keys.contains_key(&key));
         assert_eq!(local.lock().unwrap().len(), 2);
@@ -844,10 +741,7 @@ mod tests {
         let sites: V = serde_json::from_str(SITES).unwrap();
         assert!(nav_allowed(&sites["netease"], "https://music.163.com/#/my"));
         assert!(!nav_allowed(&sites["netease"], "http://music.163.com/"));
-        assert!(!nav_allowed(
-            &sites["netease"],
-            "https://music.163.com.evil.example/"
-        ));
+        assert!(!nav_allowed(&sites["netease"], "https://music.163.com.evil.example/"));
         assert_eq!(
             canonical_playlist_url("netease", "https://music.163.com/#/playlist?id=123"),
             Some("https://music.163.com/playlist?id=123".into())
@@ -856,9 +750,6 @@ mod tests {
             canonical_playlist_url("qq", "https://y.qq.com/n/ryqq/playlist/555"),
             Some("https://y.qq.com/n/ryqq/playlist/555".into())
         );
-        assert_eq!(
-            canonical_playlist_url("netease", "https://music.163.com/"),
-            None
-        );
+        assert_eq!(canonical_playlist_url("netease", "https://music.163.com/"), None);
     }
 }

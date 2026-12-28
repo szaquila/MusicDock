@@ -1,13 +1,16 @@
-use crate::*;
-use net::{decode, param};
 use std::io::{self, BufWriter};
+
+use net::{decode, param};
 use tiny_http::{Header, Request, Response, StatusCode};
+
+use crate::*;
 
 pub type LocalFiles = Arc<Mutex<std::collections::HashMap<String, PathBuf>>>;
 pub struct State {
     pub db: Arc<Mutex<db::Db>>,
     pub jobs: Arc<Mutex<jobs::Queue>>,
-    pub web: PathBuf,
+    // pub web: PathBuf,
+    pub web: WebAssets,
     pub prefix: String,
     pub host: String,
     pub start: Instant,
@@ -17,11 +20,7 @@ fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
 fn value<'a>(r: &'a Request, k: &'static str) -> &'a str {
-    r.headers()
-        .iter()
-        .find(|h| h.field.equiv(k))
-        .map(|h| h.value.as_str())
-        .unwrap_or("")
+    r.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str()).unwrap_or("")
 }
 fn reply(req: Request, status: u16, body: Vec<u8>, mime: &str) {
     let _ = req.respond(
@@ -33,12 +32,7 @@ fn reply(req: Request, status: u16, body: Vec<u8>, mime: &str) {
     );
 }
 fn fail(req: Request, status: u16, msg: &str) {
-    reply(
-        req,
-        status,
-        json!({"detail":msg}).to_string().into_bytes(),
-        "application/json",
-    )
+    reply(req, status, json!({"detail":msg}).to_string().into_bytes(), "application/json")
 }
 fn send_json(req: Request, result: Result<V>) {
     match result {
@@ -54,11 +48,7 @@ fn range(raw: &str, size: u64) -> Option<(u64, u64)> {
     } else {
         a.parse().ok()?
     };
-    let end = if b.is_empty() || a.is_empty() {
-        last
-    } else {
-        last.min(b.parse().ok()?)
-    };
+    let end = if b.is_empty() || a.is_empty() { last } else { last.min(b.parse().ok()?) };
     (start <= end).then_some((start, end))
 }
 fn send_file(req: Request, path: &Path, mime: &str) {
@@ -84,33 +74,64 @@ fn send_file(req: Request, path: &Path, mime: &str) {
         (200, size)
     } else {
         let Some((start, end)) = range(range_header, size) else {
-            let _ = req.respond(
-                Response::empty(416)
-                    .with_header(header("Content-Range", &format!("bytes */{size}"))),
-            );
+            let _ = req.respond(Response::empty(416).with_header(header("Content-Range", &format!("bytes */{size}"))));
             return;
         };
         if file.seek(io::SeekFrom::Start(start)).is_err() {
             return fail(req, 404, "无法定位文件");
         }
-        headers.push(header(
-            "Content-Range",
-            &format!("bytes {start}-{end}/{size}"),
-        ));
+        headers.push(header("Content-Range", &format!("bytes {start}-{end}/{size}")));
         (206, end - start + 1)
     };
-    let _ = req.respond(
-        Response::new(
-            StatusCode(status),
-            headers,
-            file.take(length),
-            Some(length as usize),
-            None,
-        )
-        .with_chunked_threshold(usize::MAX),
-    );
+    let _ = req.respond(Response::new(StatusCode(status), headers, file.take(length), Some(length as usize), None).with_chunked_threshold(usize::MAX));
 }
-fn asset(req: Request, web: &Path, name: &str) {
+fn send_bytes(req: Request, data: &[u8], mime: &str) {
+    let size = data.len() as u64;
+
+    let mut headers = vec![
+        header("Content-Type", mime),
+        header("Accept-Ranges", "bytes"),
+        header("Referrer-Policy", "no-referrer"),
+        header("Cache-Control", "no-store"),
+        header("X-Content-Type-Options", "nosniff"),
+    ];
+
+    if mime.starts_with("text/html") {
+        headers.push(header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' https: http: data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ));
+    }
+
+    let range_header = value(&req, "Range");
+
+    let (status, body, range_header_value) = if range_header.is_empty() {
+        (200, data.to_vec(), None)
+    } else {
+        let Some((start, end)) = range(range_header, size) else {
+            let _ = req.respond(Response::empty(416).with_header(header("Content-Range", &format!("bytes */{size}"))));
+            return;
+        };
+
+        let start = start as usize;
+        let end = end as usize;
+        let body = data[start..=end].to_vec();
+
+        (206, body, Some(format!("bytes {start}-{end}/{size}")))
+    };
+
+    if let Some(content_range) = range_header_value {
+        headers.push(header("Content-Range", &content_range));
+    }
+
+    let mut response = Response::from_data(body).with_status_code(StatusCode(status));
+    for h in headers {
+        response = response.with_header(h);
+    }
+
+    let _ = req.respond(response);
+}
+fn asset(req: Request, web: &WebAssets, name: &str) {
     if name.contains(['/', '\\']) || name.starts_with('.') {
         return fail(req, 404, "无此资源");
     }
@@ -123,7 +144,14 @@ fn asset(req: Request, web: &Path, name: &str) {
         "svg" => "image/svg+xml",
         _ => return fail(req, 404, "无此资源"),
     };
-    send_file(req, &web.join(name), mime)
+    // 从磁盘或嵌入资源中读取
+    let Some(file) = web.get(name) else {
+        return fail(req, 404, "无此资源");
+    };
+
+    // 保留原来的 send_file 响应方式
+    // send_file(req, &web.join(name), mime)
+    send_bytes(req, &file.data, mime)
 }
 type Writer = BufWriter<Box<dyn Write + Send>>;
 fn chunk(out: &mut Writer, data: &[u8]) -> io::Result<()> {
@@ -158,29 +186,17 @@ fn search(req: Request, st: &State, q: &str, stream: bool) -> Result<()> {
         fail(req, 422, "关键词长度应在 1 到 100 之间");
         return Ok(());
     }
-    let limit = param(q, "limit")
-        .parse::<usize>()
-        .unwrap_or(12)
-        .clamp(1, 30);
+    let limit = param(q, "limit").parse::<usize>().unwrap_or(12).clamp(1, 30);
     let keys = param(q, "sources");
     let sources: Vec<V> = serde_json::from_str(sources::SITES)?;
-    let mut chosen: Vec<_> = sources
-        .iter()
-        .filter(|x| keys.split(',').any(|k| k == x["key"]))
-        .collect();
+    let mut chosen: Vec<_> = sources.iter().filter(|x| keys.split(',').any(|k| k == x["key"])).collect();
     if chosen.is_empty() {
-        chosen = sources
-            .iter()
-            .filter(|x| x["default_enabled"] == true)
-            .collect()
+        chosen = sources.iter().filter(|x| x["default_enabled"] == true).collect()
     }
     let mut request = Some(req);
     let mut output = if stream {
         let mut w = events(request.take().unwrap())?;
-        event(
-            &mut w,
-            &json!({"type":"start","keyword":keyword,"sources":chosen}).to_string(),
-        )?;
+        event(&mut w, &json!({"type":"start","keyword":keyword,"sources":chosen}).to_string())?;
         Some(w)
     } else {
         None
@@ -215,21 +231,14 @@ fn search(req: Request, st: &State, q: &str, stream: bool) -> Result<()> {
         let count = sources::list(&tracks).len();
         total += count;
         let v = json!({"type":"result","source":key,"tracks":tracks,"count":count,"error":error,"ms":start.elapsed().as_millis() as u64});
-        if let Some(w) = &mut output {
-            event(w, &v.to_string())?
-        } else {
-            all[key] = v
-        }
+        if let Some(w) = &mut output { event(w, &v.to_string())? } else { all[key] = v }
     }
     if let Some(w) = &mut output {
         event(w, &json!({"type":"done","total":total}).to_string())?;
         chunk(w, &[])?
     }
     if let Some(req) = request {
-        send_json(
-            req,
-            Ok(json!({"keyword":keyword,"results":all,"total":total})),
-        )
+        send_json(req, Ok(json!({"keyword":keyword,"results":all,"total":total})))
     }
     Ok(())
 }
@@ -237,61 +246,47 @@ fn preview(req: Request, mut track: sources::Track) {
     let Ok(target) = sources::resolve(&mut track, false, false) else {
         return fail(req, 502, "该曲目没有公开试听地址");
     };
-    let range = value(&req, "Range")
-        .strip_prefix("bytes=")
-        .unwrap_or("")
-        .to_owned();
+    let range = value(&req, "Range").strip_prefix("bytes=").unwrap_or("").to_owned();
     if !range.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
         return fail(req, 416, "范围无效");
     }
     let mut request = Some(req);
     let mut output = None;
     let mut chunked = true;
-    let result = net::stream(
-        &target.url,
-        target.referer,
-        &range,
-        &|| false,
-        &mut |info, data| {
-            if let Some(req) = request.take() {
-                let mut w = BufWriter::new(req.into_writer());
-                let code = if info.status == 206 {
-                    "206 Partial Content"
-                } else {
-                    "200 OK"
-                };
-                let mime = if info.mime.starts_with("audio/") {
-                    &info.mime
-                } else {
-                    media::audio_mime(Path::new(&format!("file.{}", target.ext)))
-                        .unwrap_or("audio/mpeg")
-                };
-                write!(
-                    w,
-                    "HTTP/1.1 {code}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n"
-                )?;
-                // WebKit 的音频解码器会先探测 bytes=0-1，再按 Content-Range 跳转。
-                if let Some(length) = info.length {
-                    chunked = false;
-                    write!(w, "Content-Length: {length}\r\n")?;
-                } else {
-                    w.write_all(b"Transfer-Encoding: chunked\r\n")?;
-                }
-                if !info.range.is_empty() {
-                    write!(w, "Content-Range: {}\r\n", info.range)?
-                }
-                w.write_all(b"\r\n")?;
-                output = Some(w)
-            }
-            let w = output.as_mut().unwrap();
-            if chunked {
-                chunk(w, data)
+    let result = net::stream(&target.url, target.referer, &range, &|| false, &mut |info, data| {
+        if let Some(req) = request.take() {
+            let mut w = BufWriter::new(req.into_writer());
+            let code = if info.status == 206 { "206 Partial Content" } else { "200 OK" };
+            let mime = if info.mime.starts_with("audio/") {
+                &info.mime
             } else {
-                w.write_all(data)?;
-                w.flush()
+                media::audio_mime(Path::new(&format!("file.{}", target.ext))).unwrap_or("audio/mpeg")
+            };
+            write!(
+                w,
+                "HTTP/1.1 {code}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n"
+            )?;
+            // WebKit 的音频解码器会先探测 bytes=0-1，再按 Content-Range 跳转。
+            if let Some(length) = info.length {
+                chunked = false;
+                write!(w, "Content-Length: {length}\r\n")?;
+            } else {
+                w.write_all(b"Transfer-Encoding: chunked\r\n")?;
             }
-        },
-    );
+            if !info.range.is_empty() {
+                write!(w, "Content-Range: {}\r\n", info.range)?
+            }
+            w.write_all(b"\r\n")?;
+            output = Some(w)
+        }
+        let w = output.as_mut().unwrap();
+        if chunked {
+            chunk(w, data)
+        } else {
+            w.write_all(data)?;
+            w.flush()
+        }
+    });
     if let Some(req) = request {
         fail(req, 502, "试听源暂时不可用")
     }
@@ -304,23 +299,11 @@ fn preview(req: Request, mut track: sources::Track) {
 }
 #[cfg(target_os = "windows")]
 fn reveal_windows(path: &Path) -> bool {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn SHParseDisplayName(
-            name: *const u16,
-            bind: *mut c_void,
-            pidl: *mut *mut c_void,
-            attrs: u32,
-            out_attrs: *mut u32,
-        ) -> i32;
-        fn SHOpenFolderAndSelectItems(
-            pidl: *const c_void,
-            cidl: u32,
-            apidl: *const *const c_void,
-            flags: u32,
-        ) -> i32;
+        fn SHParseDisplayName(name: *const u16, bind: *mut c_void, pidl: *mut *mut c_void, attrs: u32, out_attrs: *mut u32) -> i32;
+        fn SHOpenFolderAndSelectItems(pidl: *const c_void, cidl: u32, apidl: *const *const c_void, flags: u32) -> i32;
     }
     #[link(name = "ole32")]
     unsafe extern "system" {
@@ -328,25 +311,13 @@ fn reveal_windows(path: &Path) -> bool {
         fn CoTaskMemFree(ptr: *mut c_void);
         fn CoUninitialize();
     }
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
         let init = CoInitializeEx(std::ptr::null_mut(), 0x2);
         let owns = init == 0 || init == 1;
         let mut pidl: *mut c_void = std::ptr::null_mut();
         let mut ok = false;
-        if SHParseDisplayName(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            &mut pidl,
-            0,
-            std::ptr::null_mut(),
-        ) == 0
-            && !pidl.is_null()
-        {
+        if SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut()) == 0 && !pidl.is_null() {
             ok = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) == 0;
             CoTaskMemFree(pidl);
         }
@@ -358,35 +329,14 @@ fn reveal_windows(path: &Path) -> bool {
 }
 #[cfg(target_os = "windows")]
 fn open_windows(path: &Path) -> bool {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut c_void,
-            op: *const u16,
-            file: *const u16,
-            params: *const u16,
-            dir: *const u16,
-            show: i32,
-        ) -> isize;
+        fn ShellExecuteW(hwnd: *mut c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
     }
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let op: Vec<u16> = "open\0".encode_utf16().collect();
-    unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op.as_ptr(),
-            wide.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        ) > 32
-    }
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
 }
 fn reveal(path: &Path, file: bool) -> Result<V> {
     if !file {
@@ -406,9 +356,7 @@ fn reveal(path: &Path, file: bool) -> Result<V> {
     {
         if file {
             if !reveal_windows(path) {
-                std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", path.display()))
-                    .spawn()?;
+                std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn()?;
             }
         } else if !open_windows(path) {
             std::process::Command::new("explorer").arg(path).spawn()?;
@@ -416,11 +364,7 @@ fn reveal(path: &Path, file: bool) -> Result<V> {
     }
     #[cfg(target_os = "linux")]
     {
-        let target = if file {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
+        let target = if file { path.parent().unwrap_or(path) } else { path };
         if !std::process::Command::new("xdg-open")
             .arg(target)
             .status()
@@ -438,10 +382,7 @@ fn library(req: Request, st: &State, part: &str, q: &str) {
         return fail(req, 404, "无此记录");
     };
     if req.method().as_str() == "DELETE" && action.is_empty() {
-        let answer = st.db.lock().unwrap().delete(
-            id,
-            !matches!(param(q, "delete_file").as_str(), "false" | "0"),
-        );
+        let answer = st.db.lock().unwrap().delete(id, !matches!(param(q, "delete_file").as_str(), "false" | "0"));
         return send_json(req, answer);
     }
     let Ok(item) = st.db.lock().unwrap().item(id) else {
@@ -457,24 +398,16 @@ fn library(req: Request, st: &State, part: &str, q: &str) {
             }
         }
         ("POST", "reveal") => send_json(req, reveal(path, true)),
-        ("GET", "cover") => image_reply(
-            req,
-            media::embedded(path, true).or_else(|| media::cover(&item, false)),
-            Some(&item),
-        ),
+        ("GET", "cover") => image_reply(req, media::embedded(path, true).or_else(|| media::cover(&item, false)), Some(&item)),
         ("GET", "lyrics") => {
             let mut source = "本地文件";
             let mut lrc = if path.is_file() {
-                fs::read(path.with_extension("lrc"))
-                    .map(|v| media::decode_lrc(&v))
-                    .unwrap_or_default()
+                fs::read(path.with_extension("lrc")).map(|v| media::decode_lrc(&v)).unwrap_or_default()
             } else {
                 String::new()
             };
             if lrc.trim().is_empty() {
-                lrc = media::embedded(path, false)
-                    .and_then(|d| String::from_utf8(d).ok())
-                    .unwrap_or_default();
+                lrc = media::embedded(path, false).and_then(|d| String::from_utf8(d).ok()).unwrap_or_default();
                 source = "内嵌标签";
             }
             let data = if lrc.trim().is_empty() {
@@ -501,10 +434,7 @@ fn image_reply(req: Request, bytes: Option<Vec<u8>>, item: Option<&V>) {
     if let Some(t) = item {
         res = res.with_header(header(
             "Content-Disposition",
-            &format!(
-                "attachment; filename=\"cover.{ext}\"; filename*=UTF-8''{}.{ext}",
-                net::encode(&media::name(t))
-            ),
+            &format!("attachment; filename=\"cover.{ext}\"; filename*=UTF-8''{}.{ext}", net::encode(&media::name(t))),
         ))
     }
     let _ = req.respond(res);
@@ -530,10 +460,7 @@ fn api(st: &State, method: &str, path: &str, q: &str, body: V) -> Result<V> {
             let cfg = db.lock().unwrap().settings()?;
             reveal(Path::new(s(&cfg["save_dir"])), false)
         }
-        ("GET", "library") => db.lock().unwrap().library(
-            param(q, "q").trim(),
-            param(q, "limit").parse().unwrap_or(200),
-        ),
+        ("GET", "library") => db.lock().unwrap().library(param(q, "q").trim(), param(q, "limit").parse().unwrap_or(200)),
         ("POST", "playlist") => {
             let (mut v, tracks) = sources::playlist(s(&body["url"]))?;
             v["tracks"] = db.lock().unwrap().remember(tracks)?;
@@ -547,19 +474,12 @@ fn api(st: &State, method: &str, path: &str, q: &str, body: V) -> Result<V> {
             }
             let tracks: Vec<_> = {
                 let db = db.lock().unwrap();
-                items
-                    .iter()
-                    .filter_map(|item| db.track(s(&item["uid"])).ok())
-                    .collect()
+                items.iter().filter_map(|item| db.track(s(&item["uid"])).ok()).collect()
             };
             if tracks.is_empty() {
                 return Err("搜索结果已过期，请重新搜索".into());
             }
-            Ok(st
-                .jobs
-                .lock()
-                .unwrap()
-                .enqueue(tracks, body["quality"].as_str().unwrap_or("lossless")))
+            Ok(st.jobs.lock().unwrap().enqueue(tracks, body["quality"].as_str().unwrap_or("lossless")))
         }
         ("DELETE", p) if p.starts_with("downloads/") => st.jobs.lock().unwrap().cancel(&p[10..]),
         _ => Err("无此操作".into()),
@@ -585,13 +505,7 @@ pub fn handle(mut req: Request, st: &State) {
     }
     if method == "POST" && local == "desktop/file-tags" {
         let mut body = Vec::new();
-        if req
-            .as_reader()
-            .take(1048577)
-            .read_to_end(&mut body)
-            .is_err()
-            || body.len() > 1048576
-        {
+        if req.as_reader().take(1048577).read_to_end(&mut body).is_err() || body.len() > 1048576 {
             return fail(req, 413, "请求体过大");
         }
         let filename = String::from_utf8_lossy(&body);
@@ -642,13 +556,7 @@ pub fn handle(mut req: Request, st: &State) {
         }
     }
     let mut body = Vec::new();
-    if req
-        .as_reader()
-        .take(1048577)
-        .read_to_end(&mut body)
-        .is_err()
-        || body.len() > 1048576
-    {
+    if req.as_reader().take(1048577).read_to_end(&mut body).is_err() || body.len() > 1048576 {
         return fail(req, 413, "请求体过大");
     }
     let payload = if body.is_empty() {
@@ -668,13 +576,7 @@ mod tests {
         assert_eq!(range("bytes=2-20", 8), Some((2, 7)));
         assert_eq!(range("bytes=-4", 8), Some((4, 7)));
         assert_eq!(range("bytes=4-", 8), Some((4, 7)));
-        for x in [
-            "bytes=0-1,3-7",
-            "bytes=-0",
-            "bytes=30-",
-            "bytes=3-1",
-            "bytes=-",
-        ] {
+        for x in ["bytes=0-1,3-7", "bytes=-0", "bytes=30-", "bytes=3-1", "bytes=-"] {
             assert_eq!(range(x, 8), None)
         }
         assert_eq!(range("bytes=0-", 0), None);

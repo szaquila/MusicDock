@@ -1,5 +1,4 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use serde_json::{Value as V, json};
 use std::{
     fs,
     io::{Read, Seek, Write},
@@ -8,7 +7,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+use rust_embed::RustEmbed;
+use serde_json::{Value as V, json};
+
 mod db;
 mod jobs;
 mod media;
@@ -17,6 +19,76 @@ mod server;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod shell;
 mod sources;
+
+#[derive(RustEmbed)]
+#[folder = "../web"]
+#[prefix = ""]
+struct EmbeddedWeb;
+
+#[derive(Clone)]
+pub enum WebAssets {
+    Disk(PathBuf),
+    Embedded,
+}
+
+impl WebAssets {
+    pub fn get(&self, path: &str) -> Option<WebFile> {
+        match self {
+            WebAssets::Disk(root) => {
+                let path = sanitize_relative_path(path)?;
+                let file_path = root.join(path);
+
+                if !file_path.is_file() {
+                    return None;
+                }
+
+                let data = std::fs::read(&file_path).ok()?;
+                let content_type = mime_guess::from_path(&file_path).first_raw().unwrap_or("application/octet-stream").to_string();
+
+                Some(WebFile { data, content_type })
+            }
+            WebAssets::Embedded => {
+                let path = sanitize_relative_path(path)?;
+                let file = EmbeddedWeb::get(&path)?;
+
+                let content_type = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream").to_string();
+
+                Some(WebFile {
+                    data: file.data.into_owned(),
+                    content_type,
+                })
+            }
+        }
+    }
+
+    pub fn index(&self) -> Option<WebFile> {
+        self.get("index.html")
+    }
+}
+
+pub struct WebFile {
+    pub data: Vec<u8>,
+    pub content_type: String,
+}
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn sanitize_relative_path(path: &str) -> Option<String> {
+    let path = path.trim_start_matches('/');
+
+    if path.is_empty() {
+        return Some("index.html".to_string());
+    }
+
+    let p = Path::new(path);
+
+    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+
+    Some(path.to_string())
+}
+
 fn s(v: &V) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -35,18 +107,10 @@ fn random() -> u64 {
     {
         #[link(name = "bcrypt")]
         unsafe extern "system" {
-            fn BCryptGenRandom(h: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32)
-            -> i32;
+            fn BCryptGenRandom(h: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
         }
         const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let ok = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            ) == 0
-        };
+        let ok = unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 };
         if ok {
             return u64::from_ne_bytes(buf);
         }
@@ -68,41 +132,50 @@ fn lyrics(db: &Mutex<db::Db>, t: &V) -> V {
     result
 }
 fn start() -> Result<()> {
-    let server = tiny_http::Server::http("127.0.0.1:18765")
-        .or_else(|_| tiny_http::Server::http("127.0.0.1:0"))?;
-    let host = server
-        .server_addr()
-        .to_ip()
-        .ok_or("无法启动本地服务")?
-        .to_string();
+    let server = tiny_http::Server::http("127.0.0.1:18765").or_else(|_| tiny_http::Server::http("127.0.0.1:0"))?;
+    let host = server.server_addr().to_ip().ok_or("无法启动本地服务")?.to_string();
     let db = db::Db::open()?;
     let count = db.settings()?["concurrency"].as_u64().unwrap_or(2) as usize;
     let db = Arc::new(Mutex::new(db));
     let jobs = jobs::Queue::new(db.clone(), count);
-    let exe = std::env::current_exe()?;
-    let exe_dir = exe.parent().ok_or("未找到应用目录")?.to_path_buf();
-    let cwd = std::env::current_dir()?;
-    #[allow(unused_mut)]
-    let mut candidates = vec![
-        exe_dir.join("web"),
-        exe_dir.join("../Resources/web"),
-        cwd.join("web"),
-        cwd.join("../web"),
-    ];
-    // 仅开发构建使用源码路径，避免将本机项目目录写入发行包。
-    #[cfg(debug_assertions)]
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web"));
-    let web = candidates
-        .into_iter()
-        .find(|path| path.join("index.html").is_file())
-        .ok_or("应用缺少 web 资源")?;
-    let prefix = format!(
-        "/{:016x}{:016x}{:016x}{:016x}/",
-        random(),
-        random(),
-        random(),
-        random()
-    );
+    // let exe = std::env::current_exe()?;
+    // let exe_dir = exe.parent().ok_or("未找到应用目录")?.to_path_buf();
+    // let cwd = std::env::current_dir()?;
+    // #[allow(unused_mut)]
+    // let mut candidates = vec![exe_dir.join("web"),
+    // exe_dir.join("../Resources/web"), cwd.join("web"), cwd.join("../web")];
+    // // 仅开发构建使用源码路径，避免将本机项目目录写入发行包。
+    // #[cfg(debug_assertions)]
+    // candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web"
+    // )); let web = candidates
+    //     .into_iter()
+    //     .find(|path| path.join("index.html").is_file())
+    //     .ok_or("应用缺少 web 资源")?;
+    let web = if cfg!(debug_assertions) {
+        let exe = std::env::current_exe()?;
+        let exe_dir = exe.parent().ok_or("未找到应用目录")?.to_path_buf();
+        let cwd = std::env::current_dir()?;
+
+        #[allow(unused_mut)]
+        let mut candidates = vec![exe_dir.join("web"), exe_dir.join("../Resources/web"), cwd.join("web"), cwd.join("../web")];
+        // 仅开发构建使用源码路径，避免将本机项目目录写入发行包。
+        #[cfg(debug_assertions)]
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web"));
+
+        let web_dir = candidates
+            .into_iter()
+            .find(|path| path.join("index.html").is_file())
+            .ok_or("开发模式缺少 web 资源")?;
+
+        WebAssets::Disk(web_dir)
+    } else {
+        if EmbeddedWeb::get("index.html").is_none() {
+            return Err("发行包缺少嵌入的 web/index.html".into());
+        }
+
+        WebAssets::Embedded
+    };
+    let prefix = format!("/{:016x}{:016x}{:016x}{:016x}/", random(), random(), random(), random());
     let url = format!("http://{host}{prefix}");
     let local: server::LocalFiles = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let state = Arc::new(server::State {
@@ -189,9 +262,7 @@ fn window(url: &str) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn md_tags(raw: *const c_char) -> *mut c_char {
     use std::os::unix::ffi::OsStrExt;
-    let path = Path::new(std::ffi::OsStr::from_bytes(
-        unsafe { CStr::from_ptr(raw) }.to_bytes(),
-    ));
+    let path = Path::new(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(raw) }.to_bytes()));
     let v = if media::audio_mime(path).is_some() && path.is_file() {
         media::tags(path).unwrap_or(json!({}))
     } else {
@@ -203,9 +274,7 @@ unsafe extern "C" fn md_tags(raw: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn md_playlist(raw: *const c_char, platform: *const c_char) -> *mut c_char {
     let url = unsafe { CStr::from_ptr(raw) }.to_str().unwrap_or_default();
-    let site = unsafe { CStr::from_ptr(platform) }
-        .to_str()
-        .unwrap_or_default();
+    let site = unsafe { CStr::from_ptr(platform) }.to_str().unwrap_or_default();
     let Some((key, id)) = sources::detect(url).filter(|(key, _)| *key == site) else {
         return std::ptr::null_mut();
     };
@@ -247,17 +316,11 @@ mod tests {
         let path = tmp.0.join("library.db");
         let mut db = db::Db::at(&path, tmp.0.clone())?;
         let state = db.settings()?;
-        assert!(
-            db.update(&json!({"mirror_enabled":false,"save_dir":"relative"}))
-                .is_err()
-        );
+        assert!(db.update(&json!({"mirror_enabled":false,"save_dir":"relative"})).is_err());
         assert_eq!(db.settings()?, state);
         assert!(db.update(&json!({"concurrency":6})).is_err());
         db.update(&json!({"quality_pref":"standard","concurrency":3}))?;
-        let v = db.remember(vec![sources::Track(
-            json!({"uid":"abc"}),
-            json!({"private":"url"}),
-        )])?;
+        let v = db.remember(vec![sources::Track(json!({"uid":"abc"}), json!({"private":"url"}))])?;
         assert!(v[0].get("private").is_none());
         assert_eq!(db.track("abc")?.1["private"], "url");
         drop(db);
@@ -280,38 +343,25 @@ mod tests {
     #[test]
     fn offline_download_and_library() -> Result<()> {
         let tmp = Scratch::new();
-        let db = Arc::new(Mutex::new(db::Db::at(
-            &tmp.0.join("library.db"),
-            tmp.0.clone(),
-        )?));
+        let db = Arc::new(Mutex::new(db::Db::at(&tmp.0.join("library.db"), tmp.0.clone())?));
         let server = tiny_http::Server::http("127.0.0.1:0")?;
         let base = format!("http://{}", server.server_addr());
         let handle = thread::spawn(move || {
             for req in server.incoming_requests().take(2) {
                 if req.url() == "/art" {
-                    req.respond(tiny_http::Response::from_data(
-                        include_bytes!("../../assets/wechat-donate.png").as_slice(),
-                    ))
-                    .unwrap()
+                    req.respond(tiny_http::Response::from_data(include_bytes!("../../assets/wechat-donate.png").as_slice()))
+                        .unwrap()
                 } else {
-                    req.respond(tiny_http::Response::from_file(
-                        fs::File::open(sample()).unwrap(),
-                    ))
-                    .unwrap()
+                    req.respond(tiny_http::Response::from_file(fs::File::open(sample()).unwrap())).unwrap()
                 }
             }
         });
         let row = json!({"uid":"wikimedia:1","source":"wikimedia","source_id":"1","title":"晚风","artist_text":"音乐坞","artists":["音乐坞"],"album":"海边","max_quality":"128k","duration":60,"cover_url":format!("{base}/art")});
-        db.lock()
-            .unwrap()
-            .save_lyrics("wikimedia:1", &json!({"lrc":"[00:01]晚风"}));
+        db.lock().unwrap().save_lyrics("wikimedia:1", &json!({"lrc":"[00:01]晚风"}));
         let task = sources::Track(row, json!({"url":format!("{base}/song"),"ext":"mp3"}));
         let q = jobs::Queue::new(db.clone(), 1);
         let rx = q.lock().unwrap().subscribe();
-        let jobs = q
-            .lock()
-            .unwrap()
-            .enqueue(vec![task.clone(), task], "standard");
+        let jobs = q.lock().unwrap().enqueue(vec![task.clone(), task], "standard");
         assert_eq!(jobs["jobs"][0]["id"], jobs["jobs"][1]["id"]);
         loop {
             let v: V = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(8))?)?;
